@@ -689,7 +689,8 @@ pub fn max_abs(p: &Packed) -> i32 {
     if known >= 0 {
         return known;
     }
-    let m = p.vals().iter().map(|x| (*x as i32).abs()).max().unwrap_or(0);
+    // read without the borrow count: threads may share these numbers (see rt::pk_read)
+    let m = unsafe { &*p.data.as_ptr() }.iter().map(|x| (*x as i32).abs()).max().unwrap_or(0);
     p.max_abs.set(m);
     m
 }
@@ -1195,6 +1196,20 @@ fn b_map(it: &mut Interp, a: Vec<Value>) -> Res {
         out.push(it.call_native(&a[1], vec![item])?);
     }
     Ok(pack_list(out))
+}
+
+/// parallel(n, f): f(0), f(1), ... f(n - 1) at the same time, each on its own
+/// thread with its own copy of the `own` variables; returns when all are done.
+/// A compiled program runs them on n threads. The interpreter has one thread,
+/// so it runs f(0) only.
+fn b_parallel(it: &mut Interp, a: Vec<Value>) -> Res {
+    want(&a, 2, "parallel")?;
+    match a[0].as_int() {
+        Some(n) if n >= 1 => {}
+        _ => return Err("parallel(n, f) needs a whole number of threads, at least 1".into()),
+    }
+    it.call_native(&a[1], vec![Value::Num(0.0)])?;
+    Ok(Value::Nothing)
 }
 
 fn b_filter(it: &mut Interp, a: Vec<Value>) -> Res {
@@ -1743,14 +1758,47 @@ pub(crate) fn read_line(prompt: Option<&str>) -> Result<Option<String>, String> 
     // A whole line needs the terminal's normal mode, even if key() switched it.
     let was_raw = console::is_raw();
     console::leave_raw();
-    let mut line = String::new();
-    let got = std::io::stdin().read_line(&mut line);
+    let got = next_line();
     console::resume_raw(was_raw);
-    let n = got.map_err(|e| format!("couldn't read input: {}", e))?;
-    if n == 0 {
-        return Ok(None);
+    match got.map_err(|e| format!("couldn't read input: {}", e))? {
+        None => Ok(None),
+        Some(bytes) => {
+            let line = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(Some(line.trim_end_matches(&['\n', '\r'][..]).to_string()))
+        }
     }
-    Ok(Some(line.trim_end_matches(&['\n', '\r'][..]).to_string()))
+}
+
+// Input is read in chunks into this buffer and handed out a line at a time, so
+// input_waiting() also sees lines that have arrived but not been asked for yet
+// (with stdin's own buffer, a second line read along with the first was
+// invisible to it: a chess engine missed a "stop" sent right after "isready").
+static LINES: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+fn next_line() -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut buf = LINES.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(i) = buf.iter().position(|b| *b == b'\n') {
+            let rest = buf.split_off(i + 1);
+            return Ok(Some(std::mem::replace(&mut *buf, rest)));
+        }
+        // a large read goes straight past stdin's own (always empty) buffer
+        let mut chunk = vec![0u8; 65536];
+        let n = std::io::stdin().read(&mut chunk)?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(std::mem::take(&mut *buf)));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Whether a line (or part of one) has been read in but not yet handed out.
+fn lines_waiting() -> bool {
+    LINES.lock().map(|b| !b.is_empty()).unwrap_or(false)
 }
 
 fn b_clock(_: &mut Interp, _: Vec<Value>) -> Res {
@@ -2123,7 +2171,7 @@ fn b_key(_: &mut Interp, a: Vec<Value>) -> Res {
 
 fn b_input_waiting(_: &mut Interp, a: Vec<Value>) -> Res {
     want(&a, 0, "input_waiting")?;
-    Ok(Value::Bool(console::input_waiting()))
+    Ok(Value::Bool(lines_waiting() || console::input_waiting()))
 }
 
 fn b_wait(_: &mut Interp, a: Vec<Value>) -> Res {
@@ -2364,6 +2412,7 @@ pub fn all() -> Vec<(&'static str, NativeFn)> {
         ("program_folder", b_program_folder),
         ("key", b_key),
         ("wait", b_wait),
+        ("parallel", b_parallel),
         ("clear", b_clear),
         ("draw", b_draw),
         ("window", crate::gfx::b_window),

@@ -86,7 +86,7 @@ show ask helper "What is 17% of 2450? And which file here is the biggest?"
 - [Making an executable to share](#making-an-executable-to-share)
 - [Troubleshooting](#troubleshooting)
 - [The language in five minutes](#the-language-in-five-minutes)
-- [Deep learning](#deep-learning) · [Language models](#language-models) · [Games in a window](#games-in-a-window) · [3D](#3d) · [Sound](#sound) · [Built-in functions](#built-in-functions)
+- [Deep learning](#deep-learning) · [Language models](#language-models) · [Games in a window](#games-in-a-window) · [3D](#3d) · [Sound](#sound) · [Built-in functions](#built-in-functions) · [Threads](#threads)
 
 ## Install
 
@@ -965,6 +965,7 @@ music("C - E - G - E -", 0.2, "triangle")    # a tune that loops
 | Games in a window | `window window_open frame fullscreen fill rect circle ellipse ring polygon line path pixel colour_at label font measure sprite picture draw canvas gradient radial hsl mix blend smooth shadow blur glow vignette held pressed mouse screenshot` |
 | 3D | `camera cube box sphere cylinder cone plane mesh draw sun lamp sky fog shadows render to_screen` |
 | Sound | `sound music beep tune effect volume silence playing` |
+| Threads | `parallel` (plus `own` variables; see [Threads](#threads)) |
 | Other | `kind clock now check fail` |
 
 ## Speed
@@ -1072,6 +1073,43 @@ Things to know:
   `ANTARES_EXPLAIN=1`. The compiler then names every variable that ended up
   as a general value and what it was given. A common cause is two files using
   the same global name for different things.
+
+## Threads
+
+A compiled program can use every core of the processor. `parallel(n, f)` runs
+`f(0)` on the current thread and `f(1)` ... `f(n - 1)` on threads of their own,
+and returns when all of them are done. A top-level variable marked `own` is
+kept once per thread; every other global is shared:
+
+```
+results = ints(8)            # shared by every thread
+own board = ints(64)         # each thread has its own
+own nodes = int(0)
+
+to work(k) {                 # k: the thread's number
+    change nodes = nodes + 1
+    results[k] = nodes
+}
+
+parallel(4, work)
+```
+
+- A thread's `own` variables are kept from one `parallel` call to the next.
+  A new thread's start as zeros (rows and numbers), as the numbers of an
+  `ints([...])` table, or as nothing. The program's top level is thread 0.
+- `f` is a function defined with `to` that takes one input. The first problem
+  any of the threads raises is `parallel`'s problem.
+- Threads may read and write shared rows of numbers and plain numbers at the
+  same time, as threads in C do, and may all read a shared compact matrix
+  (`update_rows`, `screlu_dot`) that nothing changes while they run. Text,
+  lists, maps, files, the console and models belong to the main thread.
+- The interpreter (and a packed program) has one thread: `parallel(n, f)` runs
+  `f(0)` only, so the program still gives its answer, just more slowly.
+- Each `own` variable lives in a block per thread that every compiled function
+  receives in a register, so reading one costs the same as reading a shared
+  global. A chess engine's multi-threaded search (NARC Singularity, Antares
+  edition) is built this way: each thread has its own board, histories and
+  network accumulators, and they share the hash table.
 
 ## How it is built
 

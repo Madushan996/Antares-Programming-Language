@@ -363,6 +363,9 @@ struct Cx<'a> {
     ranges: HashMap<(usize, usize), Rg>,
     /// `lowest_bit(x)` / `highest_bit(x)` calls where `x` is certainly not 0.
     nonzero_bits: std::collections::HashSet<*const Expr>,
+    /// Globals declared with `own`: each thread has its own copy, kept in the
+    /// `Own` block that every function called by name receives as `o_`.
+    own: std::collections::HashSet<usize>,
 }
 
 /// What an innermost counting loop does with rows (see `Cx::fast_rows`).
@@ -979,6 +982,20 @@ impl<'a> Cx<'a> {
                 self.walk_expr(b, sc);
             }
             Expr::Call(f, args, _) => {
+                // parallel(n, f): f is called by name with a thread number, not passed around
+                if let Callee::Builtin(i) = self.callee(f, sc) {
+                    if self.bnames[i] == "parallel" && args.len() == 2 {
+                        if let Callee::Static(s) = self.callee(&args[1], sc) {
+                            if self.scopes[s].nparams == 1 {
+                                self.walk_expr(&args[0], sc);
+                                if !self.scopes[s].escapes {
+                                    self.join_var(s, 0, Ty::Int);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 for a in args {
                     self.walk_expr(a, sc);
                 }
@@ -1115,7 +1132,9 @@ impl<'a> Cx<'a> {
 
     /// The Rust place holding a variable (not valid for captured ones).
     fn place(&self, t: usize, idx: usize) -> String {
-        if t == 0 {
+        if t == 0 && self.own.contains(&idx) {
+            format!("(*o_).v{}", idx)
+        } else if t == 0 {
             format!("(*GV.as_mut_ptr()).v{}", idx)
         } else {
             format!("v{}", idx)
@@ -1380,6 +1399,13 @@ impl<'a> Cx<'a> {
             Expr::Call(f, args, line) => match self.callee(f, sc) {
                 Callee::Builtin(i) => {
                     let name = self.bnames[i];
+                    if name == "parallel" && args.len() == 2 {
+                        if let Callee::Static(s) = self.callee(&args[1], sc) {
+                            if self.scopes[s].nparams == 1 {
+                                return (self.parallel_code(&args[0], s, sc, *line), Ty::Dyn);
+                            }
+                        }
+                    }
                     match (name, args.len()) {
                         ("within", 3 | 4) if matches!(self.ty(&args[0], sc), Ty::Int | Ty::Num | Ty::ILit) => {
                             return self.within_code(args, sc, *line);
@@ -1984,7 +2010,7 @@ impl<'a> Cx<'a> {
             if row.table {
                 // a fixed table never moves: its own address
                 let (_, int) = self.tables[&r];
-                let name = format!("(std::ptr::addr_of_mut!(TB{}) as *mut {})", r, if int { "i64" } else { "f64" });
+                let name = format!("(std::ptr::addr_of_mut!({}) as *mut {})", self.tb(r), if int { "i64" } else { "f64" });
                 self.fast.push(((0, r), name));
                 continue;
             }
@@ -3417,7 +3443,31 @@ impl<'a> Cx<'a> {
     /// else can hold the old row, so this is the same as a new one).
     fn table_fill(&self, i: usize) -> String {
         let zero = if self.tables[&i].1 { "0i64" } else { "0.0f64" };
-        format!("(*std::ptr::addr_of_mut!(TB{})).fill({});\n", i, zero)
+        format!("(*std::ptr::addr_of_mut!({})).fill({});\n", self.tb(i), zero)
+    }
+
+    /// parallel(n, f) with f a function called by name: f(0) on this thread and
+    /// f(1) ... f(n - 1) on threads of their own, each with its own `Own` block.
+    fn parallel_code(&mut self, n: &Expr, s: usize, sc: usize, line: u32) -> String {
+        let count = self.int_code(n, sc, line);
+        let want = self.var_ty_param(s, 0);
+        let arg = if want == Ty::Whole { "(k_ as i64)".to_string() } else { conv("(k_ as i64)".into(), Ty::Int, want) };
+        let call = self.static_call(s, format!("f{}({}, p_ as *mut Own, 1)", s, arg));
+        let body = format!("let _ = {}; Ok(())", call);
+        format!(
+            "{{ run_parallel({}, &|k_: usize, p_: usize| -> R<()> {{ unsafe {{ {} }} }}, own_get, {})?; Value::Nothing }}",
+            count, body, line
+        )
+    }
+
+    /// The Rust place of fixed table `i`: a static, or for an `own` table its
+    /// field in this thread's `Own` block.
+    fn tb(&self, i: usize) -> String {
+        if self.own.contains(&i) {
+            format!("(*o_).t{}", i)
+        } else {
+            format!("TB{}", i)
+        }
     }
 
     /// The table a variable refers to, if it is one: (Rust expression for the
@@ -3427,7 +3477,7 @@ impl<'a> Cx<'a> {
             return None;
         }
         let &(_, int) = self.tables.get(&(idx as usize))?;
-        Some((format!("TB{}", idx), int))
+        Some((self.tb(idx as usize), int))
     }
 
     /// Code for a position into a table: (i64 code, whether the position is an
@@ -3572,9 +3622,9 @@ impl<'a> Cx<'a> {
     /// The depth to give a function called by name.
     fn depth_arg(&self) -> &'static str {
         if self.cur.is_some() {
-            "d_ + 1"
+            "o_, d_ + 1"
         } else {
-            "depth() + 1"
+            "o_, depth() + 1"
         }
     }
 
@@ -3698,6 +3748,11 @@ impl<'a> Cx<'a> {
                     Callee::Builtin(i) => {
                         if calls_back(self.bnames[i]) {
                             out.unknown = true;
+                        }
+                        if self.bnames[i] == "parallel" && args.len() == 2 {
+                            if let Callee::Static(s) = self.callee(&args[1], sc) {
+                                out.calls.push(s);
+                            }
                         }
                     }
                     Callee::Dynamic => {
@@ -4444,6 +4499,7 @@ impl<'a> Cx<'a> {
                 sig.push(format!("mut v{}: {}", i, rust_ty(self.scopes[s].vars[i])));
             }
         }
+        sig.push("o_: *mut Own".into());
         sig.push("d_: usize".into());
         let body = self.fn_body(s, ret, true);
         let ret_ty = if self.inf[s] { rust_ty(ret).to_string() } else { format!("R<{}>", rust_ty(ret)) };
@@ -4468,10 +4524,11 @@ impl<'a> Cx<'a> {
             if self.scopes[*s].escapes {
                 let n = self.scopes[*s].nparams;
                 let mut args: Vec<String> = (0..n).map(|_| "a_.next().unwrap()".to_string()).collect();
+                args.push("o_".into());
                 args.push("depth() + 1".into());
                 let call = self.static_call(*s, format!("f{}({})", s, args.join(", ")));
                 init.push_str(&format!(
-                    "(*GV.as_mut_ptr()).v{gi} = rust_fn_p({name:?}, {names}, |args: Vec<Value>| -> R<Value> {{ let mut a_ = args.into_iter(); let r_ = unsafe {{ {call} }}; Ok({conv}) }});\n",
+                    "(*GV.as_mut_ptr()).v{gi} = rust_fn_p({name:?}, {names}, move |args: Vec<Value>| -> R<Value> {{ let mut a_ = args.into_iter(); let r_ = unsafe {{ {call} }}; Ok({conv}) }});\n",
                     gi = gi,
                     name = self.scopes[*s].name,
                     names = self.param_names(*s, n),
@@ -4485,8 +4542,27 @@ impl<'a> Cx<'a> {
         let mut fields = String::new();
         let mut inits = String::new();
         let mut tables = String::new();
+        // `own` globals: one block per thread (made zeroed, then the fields that aren't plain numbers are set)
+        let mut own_fields = String::from("    _pad: u64,\n");
+        let mut own_inits = String::new();
         for i in 0..g.vars.len() {
             if self.is_builtin(i) {
+                continue;
+            }
+            if self.own.contains(&i) && !self.static_fn.contains_key(&i) {
+                let name = self.gnames.get(i).map(|s| s.as_str()).unwrap_or("");
+                if let Some(&(len, int)) = self.tables.get(&i) {
+                    let ty = if int { "i64" } else { "f64" };
+                    own_fields.push_str(&format!("    t{}: [{}; {}],   // {}\n", i, ty, len, name));
+                    if let Some(vals) = self.table_init.get(&i) {
+                        let nums: Vec<String> = vals.iter().map(|v| format!("{}i64", v)).collect();
+                        own_inits.push_str(&format!("    (*p).t{} = [{}];\n", i, nums.join(", ")));
+                    }
+                } else {
+                    let t = g.vars[i];
+                    own_fields.push_str(&format!("    v{}: {},   // {}\n", i, rust_ty(t), name));
+                    own_inits.push_str(&format!("    std::ptr::addr_of_mut!((*p).v{}).write({});\n", i, zero_of(t)));
+                }
                 continue;
             }
             if let Some(&(len, int)) = self.tables.get(&i) {
@@ -4518,9 +4594,11 @@ impl<'a> Cx<'a> {
         let file_list: Vec<String> = files.iter().map(|(n, s)| format!("({:?}, {:?})", n, s)).collect();
 
         format!(
-            "// Generated by `antares build`. Do not edit.\n#![allow(warnings)]\nuse antares::rt::*;\n\nstruct Globals {{\n{fields}}}\n\n// at a fixed address, so reading a variable needs no pointer to be loaded first\nstatic mut GV: std::mem::MaybeUninit<Globals> = std::mem::MaybeUninit::uninit();\nstatic mut S: *const Vec<Value> = std::ptr::null();\nstatic mut A: *const Vec<T> = std::ptr::null();\n\n{tables}\n#[inline(always)]\nunsafe fn sc(i: usize) -> Value {{ (&*S)[i].clone() }}\n\n#[inline(always)]\nunsafe fn ac(i: usize) -> T {{ (&*A)[i].clone() }}\n\n{items}unsafe fn main_body() -> R<()> {{\n{init}{body}Ok(())\n}}\n\nfn body() -> R<()> {{\n    let g = Globals {{ {inits} }};\n    let strs: Vec<Value> = vec![{strs}];\n    let arrs: Vec<T> = vec![{arrs}];\n    unsafe {{\n        GV.write(g);\n        S = &strs;\n        A = &arrs;\n        main_body()\n    }}\n}}\n\nstatic FILES: &[(&str, &str)] = &[{files}];\nstatic MAIN_SRC: &str = {main:?};\n\nfn main() {{\n    start(FILES, MAIN_SRC, body)\n}}\n",
+            "// Generated by `antares build`. Do not edit.\n#![allow(warnings)]\nuse antares::rt::*;\n\nstruct Globals {{\n{fields}}}\n\n// at a fixed address, so reading a variable needs no pointer to be loaded first\nstatic mut GV: std::mem::MaybeUninit<Globals> = std::mem::MaybeUninit::uninit();\nstatic mut S: *const Vec<Value> = std::ptr::null();\nstatic mut A: *const Vec<T> = std::ptr::null();\n\n{tables}\n// what each thread has its own copy of (`own` variables)\nstruct Own {{\n{own_fields}}}\n\nstatic mut OWNS: [usize; 1024] = [0; 1024];\n\n// thread k's own block, made by that thread when it first asks for it\nunsafe fn own_get(k: usize) -> usize {{\n    if OWNS[k] == 0 {{\n        let p = std::alloc::alloc_zeroed(std::alloc::Layout::new::<Own>()) as *mut Own;\n        if p.is_null() {{ std::alloc::handle_alloc_error(std::alloc::Layout::new::<Own>()); }}\n{own_inits}        OWNS[k] = p as usize;\n    }}\n    OWNS[k]\n}}\n\n#[inline(always)]\nunsafe fn sc(i: usize) -> Value {{ (&*S)[i].clone() }}\n\n#[inline(always)]\nunsafe fn ac(i: usize) -> T {{ (&*A)[i].clone() }}\n\n{items}unsafe fn main_body() -> R<()> {{\nlet o_: *mut Own = own_get(0) as *mut Own;\n{init}{body}Ok(())\n}}\n\nfn body() -> R<()> {{\n    let g = Globals {{ {inits} }};\n    let strs: Vec<Value> = vec![{strs}];\n    let arrs: Vec<T> = vec![{arrs}];\n    unsafe {{\n        GV.write(g);\n        S = &strs;\n        A = &arrs;\n        main_body()\n    }}\n}}\n\nstatic FILES: &[(&str, &str)] = &[{files}];\nstatic MAIN_SRC: &str = {main:?};\n\nfn main() {{\n    start(FILES, MAIN_SRC, body)\n}}\n",
             fields = fields,
             tables = tables,
+            own_fields = own_fields,
+            own_inits = own_inits,
             items = self.items,
             init = init,
             body = body,
@@ -4784,6 +4862,7 @@ pub fn build(path: &str, out: Option<&str>, cpu: Option<&str>, embed: &[String],
         table_init: HashMap::new(),
         ranges: HashMap::new(),
         nonzero_bits: std::collections::HashSet::new(),
+        own: parser.owned().iter().map(|i| *i as usize).collect(),
     };
     cx.infer(&stmts);
     cx.infer_whole(&stmts);

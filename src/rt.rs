@@ -108,6 +108,44 @@ pub fn start(files: &'static [(&'static str, &'static str)], main_src: &'static 
     std::process::exit(code);
 }
 
+/// parallel(n, f): runs f(0) on this thread and f(1) ... f(n - 1) on threads of
+/// their own, then waits for them all. `own(k)` gives thread k's block of `own`
+/// variables (made on this thread, before any thread starts). The first
+/// problem, in thread order, is the result.
+pub fn run_parallel(n: i64, f: &(dyn Fn(usize, usize) -> R<()> + Sync), own: unsafe fn(usize) -> usize, line: u32) -> R<()> {
+    if n < 1 || n > 1024 {
+        return fail(format!("parallel(n, f) runs 1 to 1024 threads, not {}", n), line);
+    }
+    let n = n as usize;
+    if n == 1 {
+        return f(0, unsafe { own(0) });
+    }
+    std::thread::scope(|scope| {
+        let mut handles = vec![];
+        for k in 1..n {
+            // each thread makes its own block the first time, so the values in it are its own
+            let h = std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn_scoped(scope, move || f(k, unsafe { own(k) }));
+            match h {
+                Ok(h) => handles.push(h),
+                Err(e) => return fail(format!("couldn't start a thread: {}", e), line),
+            }
+        }
+        let mut result = f(0, unsafe { own(0) });
+        for h in handles {
+            let r = match h.join() {
+                Ok(r) => r,
+                Err(_) => fail("a thread stopped with a crash", line),
+            };
+            if result.is_ok() {
+                result = r;
+            }
+        }
+        result
+    })
+}
+
 /// Registers the files packed into this program (called first by generated code).
 pub fn embed(files: &[(&'static str, &'static [u8])]) {
     crate::builtins::set_embedded(files);
@@ -556,16 +594,14 @@ pub use crate::interp::{shl, shr};
 /// A row of 64-bit whole numbers.
 pub type IA = Rc<Vec<i64>>;
 
-static mut EMPTY_IARR: *const IA = std::ptr::null();
 
 #[inline]
 pub fn iarr0() -> IA {
-    unsafe {
-        if EMPTY_IARR.is_null() {
-            EMPTY_IARR = Box::into_raw(Box::new(Rc::new(Vec::new())));
-        }
-        (*EMPTY_IARR).clone()
+    // one empty row per thread, so threads never share its count
+    thread_local! {
+        static EMPTY_I: IA = Rc::new(Vec::new());
     }
+    EMPTY_I.with(|e| e.clone())
 }
 
 #[cold]
@@ -951,6 +987,14 @@ impl PkKey for Value {
     }
 }
 
+/// The numbers of compact rows that are only read here. Read without the
+/// borrow count, so threads can share them (a program's threads read the
+/// network weights at the same time; nothing changes them while threads run).
+#[inline(always)]
+fn pk_read(p: &PK) -> &[i16] {
+    unsafe { (*p.data.as_ptr()).as_slice() }
+}
+
 /// Makes a compact value unshared before it is changed in place.
 #[inline]
 fn pk_unique(m: &mut PK) {
@@ -1013,7 +1057,7 @@ pub fn pk_update_from<D: PkKey, S: PkKey>(m: &mut PK, d: D, s: S, w: &PK, adds: 
     if let Ok(di) = d.pos(m.rows, line) {
         if di != si {
             pk_unique(m);
-            let wd = w.vals();
+            let wd = pk_read(w);
             let mut md = m.vals_mut();
             let (base, out): (&[i16], &mut [i16]) = if si < di {
                 let (lo, hi) = md.split_at_mut(di * h);
@@ -1027,8 +1071,8 @@ pub fn pk_update_from<D: PkKey, S: PkKey>(m: &mut PK, d: D, s: S, w: &PK, adds: 
     }
     let mut out = vec![0i16; h];
     {
-        let (md, wd) = (m.vals(), w.vals());
-        at(crate::builtins::update_rows_into(&mut out, &md[si * h..(si + 1) * h], w.rows, &wd, adds, n_add, subs, n_sub), line)?;
+        let (md, wd) = (m.vals(), pk_read(w));
+        at(crate::builtins::update_rows_into(&mut out, &md[si * h..(si + 1) * h], w.rows, wd, adds, n_add, subs, n_sub), line)?;
     }
     let di = d.pos(m.rows, line)?;
     pk_unique(m);
@@ -1045,9 +1089,9 @@ pub fn pk_update_with<D: PkKey>(m: &mut PK, d: D, base: &PK, w: &PK, adds: &T, n
     if let (true, Ok(di)) = (plain, d.pos(m.rows, line)) {
         let h = m.cols;
         pk_unique(m);
-        let (bd, wd) = (base.vals(), w.vals());
+        let (bd, wd) = (pk_read(base), pk_read(w));
         let mut md = m.vals_mut();
-        return at(crate::builtins::update_rows_into(&mut md[di * h..(di + 1) * h], &bd, w.rows, &wd, adds, n_add, subs, n_sub), line);
+        return at(crate::builtins::update_rows_into(&mut md[di * h..(di + 1) * h], bd, w.rows, wd, adds, n_add, subs, n_sub), line);
     }
     pk_update_general(m, d.value(), Value::Packed(base.clone()), w, adds, n_add, subs, n_sub, line)
 }
@@ -1089,7 +1133,7 @@ pub fn pk_screlu<X: PkKey, W: PkKey>(x: &PK, xr: Option<X>, w: &PK, wr: Option<W
         Some(k) => k.pos(w.rows, line)?,
         None => 0,
     };
-    let (xd, wd) = (x.vals(), w.vals());
+    let (xd, wd) = (x.vals(), pk_read(w));
     let (xs, ws) = (&xd[xi * x.cols..(xi + 1) * x.cols], &wd[wi * w.cols..(wi + 1) * w.cols]);
     at(crate::builtins::screlu_dot_rows(xs, ws, || crate::builtins::max_abs(w), cap), line)
 }
@@ -1143,7 +1187,11 @@ pub fn arr_of(data: Vec<f64>) -> T {
 /// The starting value of an array variable.
 #[inline]
 pub fn arr0() -> T {
-    unsafe { (*EMPTY_ARR).clone() }
+    // one empty row per thread, so threads never share its count
+    thread_local! {
+        static EMPTY_T: T = tensor::new(vec![0], vec![]);
+    }
+    EMPTY_T.with(|e| e.clone())
 }
 
 #[inline(always)]
