@@ -1,0 +1,32 @@
+# Threads: parallel(n, f) and `own` variables.
+# A compiled program runs f(0) here and f(1) .. f(n - 1) on threads of their
+# own; the interpreter has one thread and runs f(0) only. What this prints is
+# the same either way (thread 0's results); the checks cover the other threads.
+
+results = ints(8)            # shared by every thread
+own mine = int(0)            # each thread has its own, kept between parallel calls
+own seen = ints(4)
+
+to work(k) {
+    total = int(0)
+    i = int(0)
+    while i < 100000 {
+        total = total + (i & 3)
+        i = i + 1
+    }
+    change mine = mine + k + 1
+    seen[0] = seen[0] + total
+    results[k] = mine * 1000000 + seen[0]
+}
+
+parallel(4, work)
+show "after one call: {results[0]}"
+parallel(4, work)
+show "after two calls: {results[0]}"
+# each thread kept its own count: thread k has added k + 1 twice
+k = 1
+while k < 4 {
+    check(results[k] == 0 or results[k] == (2 * (k + 1)) * 1000000 + 300000, "thread {k} didn't keep its own variables")
+    k = k + 1
+}
+show "main thread's own count: {mine}"

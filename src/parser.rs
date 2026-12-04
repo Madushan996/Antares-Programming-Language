@@ -75,6 +75,8 @@ pub struct Parser {
     ranged: Vec<(u32, Expr, Expr, u32)>,
     /// Whether the shape just read was written `list of ...`.
     saw_list_of: bool,
+    /// Top-level variables declared with `own`: every thread has its own copy.
+    owned: Vec<u32>,
 }
 
 /// A copy of a range bound: a number, a variable, or arithmetic on them, with
@@ -192,6 +194,7 @@ impl Parser {
             packed: None,
             ranged: vec![],
             saw_list_of: false,
+            owned: vec![],
         }
     }
 
@@ -238,6 +241,11 @@ impl Parser {
     /// Every file brought in with `use`: (name, source).
     pub fn files(&self) -> &[(String, String)] {
         &self.files
+    }
+
+    /// The global slots declared with `own` (one copy per thread).
+    pub fn owned(&self) -> &[u32] {
+        &self.owned
     }
 
     pub fn global_count(&self) -> usize {
@@ -945,6 +953,23 @@ impl Parser {
                 let value = Expr::Binary(op, Box::new(old), Box::new(self.expr()?), line);
                 let idx = self.declare(&name);
                 Ok(Stmt::Assign { idx, value })
+            }
+            // `own name = value` at the top level: every thread has its own copy
+            Tok::Ident(w) if w == "own" && matches!(self.peek_at(1), Tok::Ident(_)) && *self.peek_at(2) == Tok::Assign => {
+                if self.scopes.len() != 1 {
+                    return self.err("`own` belongs on a top-level variable (each thread then has its own copy of it)".into());
+                }
+                self.advance();
+                let name = match self.peek().clone() {
+                    Tok::Ident(n) => n,
+                    _ => unreachable!(),
+                };
+                let st = self.statement()?;
+                let idx = self.declare(&name);
+                if !self.owned.contains(&idx) {
+                    self.owned.push(idx);
+                }
+                Ok(st)
             }
             Tok::Ident(name) if *self.peek_at(1) == Tok::Assign => {
                 self.advance();

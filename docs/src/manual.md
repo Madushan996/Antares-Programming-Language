@@ -790,6 +790,33 @@ to mse(guess, target) = mean((guess - target) ^ 2)
 
 > **Tip.** Every file shares one set of global names. If two files use the same global name for different things, they will interfere with each other, and in compiled programs this also slows the code down. Give library globals distinctive names.
 
+## Threads: parallel and own
+
+`parallel(n, f)` calls `f(0)`, `f(1)`, ... `f(n - 1)` at the same time: `f(0)` on the current thread and the others on threads of their own. It returns when all of them have finished. `f` must be a function defined with `to` that takes one input, the thread's number.
+
+A top-level variable declared with `own` is kept once per thread. Every other global is shared by all threads:
+
+<!-- norun -->
+```antares
+results = ints(8)            # shared by every thread
+own mine = int(0)            # each thread has its own
+
+to work(k) {
+    change mine = mine + k + 1
+    results[k] = mine
+}
+
+parallel(4, work)
+parallel(4, work)
+show results[0], results[3]  # compiled: 2 8 (each thread kept its own count)
+```
+
+- A thread keeps its `own` variables from one `parallel` call to the next. A new thread's copies start as zeros (rows of `ints` or `zeros`, and numbers), as the numbers of an `ints([...])` table, or as `nothing`. The program's top level runs as thread 0.
+- The first problem raised by any thread (in thread order) is the problem of the `parallel` call.
+- Threads may read and write shared rows of numbers and plain numbers at the same time, as threads in C and C++ do: what one thread writes, the others see, with no ordering beyond that. All threads may read a shared compact matrix (with `update_rows` and `screlu_dot`) that nothing changes while they run.
+- Give threads numbers and rows of numbers. Text, lists, maps, files, the console and models belong to the main thread.
+- Threads exist only in compiled programs. The interpreter, and a packed program, has one thread: there `parallel(n, f)` runs `f(0)` only, so in the example above `results[3]` stays 0.
+
 # Tensors and Numerical Computing {#tensors}
 
 ## Making tensors
